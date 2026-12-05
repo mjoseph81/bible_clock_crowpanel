@@ -1,0 +1,15 @@
+# Credentials
+secrets.h
+
+# Python virtual environment & raw source text
+.venv/
+__pycache__/
+pg1581.txt
+
+# Arduino / Editor build artifacts
+build/
+*.bin
+!data/index.bin
+.vscode/
+*.tmp
+*.bak
