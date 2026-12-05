@@ -1,5 +1,4 @@
 # Credentials
-secrets.h
 
 # Python virtual environment & raw source text
 .venv/
