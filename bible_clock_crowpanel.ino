@@ -274,6 +274,7 @@ void enterConfigMode() {
   lv_obj_set_style_text_font(label_verse, &lv_font_montserrat_16, 0);
   lv_label_set_text(label_verse, "Scanning nearby Wi-Fi networks...");
   lv_label_set_text(label_ref, "Please wait...");
+  lv_label_set_text(label_ref_bold, "");
   renderScreenNow(true);
 
   scanAvailableNetworks();
