@@ -1,14 +1,10 @@
-# Credentials
-
-# Python virtual environment & raw source text
-.venv/
-__pycache__/
-pg1581.txt
-
-# Arduino / Editor build artifacts
+# Build artifacts & temporary files
 build/
 *.bin
-!data/index.bin
-.vscode/
-*.tmp
-*.bak
+*.elf
+*.map
+*.o
+*.d
+.DS_Store
+__pycache__/
+*.pyc

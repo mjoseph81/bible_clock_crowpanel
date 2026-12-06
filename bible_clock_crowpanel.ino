@@ -2,28 +2,16 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
-#include <Wire.h>
 #include <LittleFS.h>
 #include <time.h>
-#include <TCA9554.h>
 #include <lvgl.h>
-#include <Arduino_GFX_Library.h>
+#include "EPD.h"
 
-// ================= HARDWARE & PINOUT =================
-#define LCD_DC      27
-#define LCD_CS      5
-#define LCD_SCK     18
-#define LCD_MOSI    23
-#define LCD_MISO    19
-#define LCD_BL      25
-#define I2C_SDA     21
-#define I2C_SCL     22
-#define TCA_ADDR    0x20
-#define CONFIG_BTN  0     // Integrated BOOT button (active LOW)
-
-#ifndef BLACK
-  #define BLACK   RGB565_BLACK
-#endif
+// ================= CROWPANEL 4.2" E-PAPER (V1.2A GREEN-STICKER REV) =================
+// SCK(12), MOSI(11), RES(47), DC(46), CS(45), BUSY(48) are defined in EPD_SPI.h
+#define EPD_PWR     7     // IO7 display power control (must be HIGH)
+#define EPD_PWR_2   41    // IO41 secondary power control on V1.2A green-sticker rev (must be HIGH)
+#define CONFIG_BTN  2     // IO2_MENU (active LOW)
 
 // ================= CONFIG & NVS GLOBALS =================
 Preferences prefs;
@@ -37,32 +25,67 @@ const char* DEFAULT_TZ     = "EST5EDT,M3.2.0,M11.1.0";
 String cfg_ssid = "";
 String cfg_pass = "";
 String cfg_tz   = DEFAULT_TZ;
-String cfg_mode = "time";   // "time" = match clock time, "random" = any random verse
+String cfg_mode = "time";
 String scannedSsidOptions = "";
 
-// ================= DISPLAY & LVGL GLOBALS =================
-TCA9554 TCA(TCA_ADDR);
-Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCK, LCD_MOSI, LCD_MISO);
-Arduino_GFX *gfx = new Arduino_ST7796(bus, GFX_NOT_DEFINED, 1, true);
-
-static const uint32_t SCREEN_W = 480;
-static const uint32_t SCREEN_H = 320;
+// ================= LVGL & 1-BIT E-PAPER FRAMEBUFFER =================
+static const uint32_t SCREEN_W = EPD_W; // 400
+static const uint32_t SCREEN_H = EPD_H; // 300
 static lv_disp_draw_buf_t draw_buf;
-static lv_color_t buf1[SCREEN_W * 4];
+static lv_color_t buf1[SCREEN_W * 10];          // 8 KB LVGL stripe buffer
+static uint8_t epd_image[EPD_W * EPD_H / 8];    // 15 KB 1-bit display buffer (0xFF = white, 0x00 = black)
 
 lv_obj_t *label_time;
 lv_obj_t *label_verse;
 lv_obj_t *label_ref;
+lv_obj_t *label_ref_bold;
 
 int last_displayed_minute = -1;
+int partial_refresh_count = 0;
+bool force_full_refresh   = true;
 unsigned long holdStartMs = 0;
 
-// ================= LVGL FLUSH CALLBACK =================
+// ================= LVGL -> V1.2A GREEN-STICKER EPD FLUSH CALLBACK =================
 void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color_p) {
-  uint32_t w = (area->x2 - area->x1 + 1);
-  uint32_t h = (area->y2 - area->y1 + 1);
-  gfx->draw16bitRGBBitmap(area->x1, area->y1, (uint16_t *)&color_p->full, w, h);
+  uint16_t *px = (uint16_t *)color_p;
+
+  // Pack 10-line LVGL RGB565 stripe into 1-bit MSB-first framebuffer (1 = white, 0 = black)
+  for (int y = area->y1; y <= area->y2; y++) {
+    for (int x = area->x1; x <= area->x2; x++) {
+      uint32_t byte_idx = (y * (EPD_W / 8)) + (x / 8);
+      uint8_t  bit_mask = 0x80 >> (x % 8);
+      if (*px < 0x8410) {
+        epd_image[byte_idx] &= ~bit_mask; // Black pixel (0 = black in 0x13 DTM2)
+      } else {
+        epd_image[byte_idx] |= bit_mask;  // White pixel (1 = white in 0x13 DTM2)
+      }
+      px++;
+    }
+  }
+
+  // Push buffer to physical e-paper panel on the final stripe
+  // Note: EPD_Display() and EPD_Display_Fast() in V1.2A EPD.cpp call EPD_Update() internally
+  if (lv_disp_flush_is_last(disp)) {
+    Serial.println("[EPD] Refreshing display...");
+    EPD_RESET();
+    delay(100);
+    EPD_Init();
+    delay(100);
+    EPD_Display_Fast(epd_image);
+    force_full_refresh = false;
+    Serial.println("[EPD] Refresh complete.");
+  }
+
   lv_disp_flush_ready(disp);
+}
+
+void renderScreenNow(bool fullRefresh = false) {
+  if (fullRefresh) {
+    force_full_refresh = true;
+  }
+  lv_obj_invalidate(lv_scr_act());
+  lv_tick_inc(50);
+  lv_timer_handler();
 }
 
 // ================= BUTTON TRIGGER CHECK =================
@@ -237,8 +260,7 @@ void handleSave() {
       "<h2>Settings Saved!</h2><p>Rebooting Bible Clock...</p></body></html>");
 
     lv_label_set_text(label_verse, "Settings saved!\nRebooting...");
-    lv_tick_inc(5);
-    lv_timer_handler();
+    renderScreenNow(true);
     delay(1500);
     ESP.restart();
   } else {
@@ -252,8 +274,7 @@ void enterConfigMode() {
   lv_obj_set_style_text_font(label_verse, &lv_font_montserrat_16, 0);
   lv_label_set_text(label_verse, "Scanning nearby Wi-Fi networks...");
   lv_label_set_text(label_ref, "Please wait...");
-  lv_tick_inc(5);
-  lv_timer_handler();
+  renderScreenNow(true);
 
   scanAvailableNetworks();
 
@@ -268,8 +289,7 @@ void enterConfigMode() {
                "\n\n2. Open browser to:\nhttp://" + apIP.toString();
   lv_label_set_text(label_verse, msg.c_str());
   lv_label_set_text(label_ref, "Waiting for configuration...");
-  lv_tick_inc(5);
-  lv_timer_handler();
+  renderScreenNow(true);
 
   dnsServer.start(53, "*", apIP);
 
@@ -289,8 +309,6 @@ void enterConfigMode() {
   while (true) {
     dnsServer.processNextRequest();
     server.handleClient();
-    lv_tick_inc(5);
-    lv_timer_handler();
     delay(5);
   }
 }
@@ -310,7 +328,6 @@ bool getCompletelyRandomVerse(String &outRef, String &outText) {
     return false;
   }
 
-  // Seek to a random byte offset, skip the partial line, and read the next full line
   uint32_t randPos = random(0, fileSize);
   verseFile.seek(randPos);
   if (randPos > 0) {
@@ -320,7 +337,6 @@ bool getCompletelyRandomVerse(String &outRef, String &outText) {
   String line = verseFile.readStringUntil('\n');
   line.trim();
 
-  // Wrap around to the start of the file if randPos landed on the final line
   if (line.length() == 0) {
     verseFile.seek(0);
     line = verseFile.readStringUntil('\n');
@@ -357,7 +373,6 @@ bool getRandomVerseForTime(int hour12, int minute, String &outRef, String &outTe
   uint16_t count = 0;
 
   if (minute == 0) {
-    // At :00, read all 60 slots (360 bytes) for chapter `hour12` and pick a random valid verse (1..59)
     uint32_t offsets[60];
     uint16_t counts[60];
     int validMins[60];
@@ -415,17 +430,12 @@ bool getRandomVerseForTime(int hour12, int minute, String &outRef, String &outTe
   return false;
 }
 
-// ================= BUILD UI (400x300 TARGET BOX) =================
+// ================= BUILD UI (FULL 400x300 E-PAPER CANVAS) =================
 void buildUI() {
-  lv_obj_set_style_bg_color(lv_scr_act(), lv_color_hex(0x222222), 0);
-
-  lv_obj_t *paper = lv_obj_create(lv_scr_act());
-  lv_obj_set_size(paper, 400, 300);
-  lv_obj_center(paper);
+  lv_obj_t *paper = lv_scr_act();
   lv_obj_set_style_bg_color(paper, lv_color_white(), 0);
   lv_obj_set_style_border_color(paper, lv_color_black(), 0);
   lv_obj_set_style_border_width(paper, 2, 0);
-  lv_obj_set_style_radius(paper, 0, 0);
   lv_obj_set_style_pad_all(paper, 14, 0);
   lv_obj_clear_flag(paper, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -442,10 +452,18 @@ void buildUI() {
   lv_obj_align(line, LV_ALIGN_TOP_MID, 0, 38);
 
   label_ref = lv_label_create(paper);
-  lv_label_set_text(label_ref, "Hold BOOT 3s for Setup");
+  lv_label_set_text(label_ref, "Hold MENU 3s for Setup");
   lv_obj_set_style_text_color(label_ref, lv_color_black(), 0);
-  lv_obj_set_style_text_font(label_ref, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_font(label_ref, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_letter_space(label_ref, 1, 0);
   lv_obj_align(label_ref, LV_ALIGN_BOTTOM_MID, 0, 0);
+
+  label_ref_bold = lv_label_create(paper);
+  lv_label_set_text(label_ref_bold, "Hold MENU 3s for Setup");
+  lv_obj_set_style_text_color(label_ref_bold, lv_color_black(), 0);
+  lv_obj_set_style_text_font(label_ref_bold, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_text_letter_space(label_ref_bold, 1, 0);
+  lv_obj_align(label_ref_bold, LV_ALIGN_BOTTOM_MID, 1, 0);
 
   label_verse = lv_label_create(paper);
   lv_label_set_long_mode(label_verse, LV_LABEL_LONG_WRAP);
@@ -453,7 +471,7 @@ void buildUI() {
   lv_obj_set_style_text_align(label_verse, LV_TEXT_ALIGN_CENTER, 0);
   lv_obj_set_style_text_color(label_verse, lv_color_black(), 0);
   lv_obj_set_style_text_font(label_verse, &lv_font_montserrat_20, 0);
-  lv_label_set_text(label_verse, "Connecting to Wi-Fi...");
+  lv_label_set_text(label_verse, "Starting Bible Clock...");
   lv_obj_align(label_verse, LV_ALIGN_CENTER, 0, 8);
 }
 
@@ -468,6 +486,7 @@ void updateClockAndVerse() {
     return;
   }
   last_displayed_minute = timeinfo.tm_min;
+  Serial.printf("[CLK] New minute: %02d:%02d:%02d\n", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
 
   int hour12 = timeinfo.tm_hour % 12;
   if (hour12 == 0) hour12 = 12;
@@ -487,7 +506,11 @@ void updateClockAndVerse() {
   }
 
   lv_label_set_text(label_verse, verseText.c_str());
-  lv_label_set_text(label_ref, (ref).c_str());
+  lv_label_set_text(label_ref, ref.c_str());
+  lv_label_set_text(label_ref_bold, ref.c_str());
+
+  Serial.printf("[VERSE] %s -> calling renderScreenNow()\n", ref.c_str());
+  renderScreenNow(timeinfo.tm_min == 0);
 }
 
 // ================= SETUP & LOOP =================
@@ -496,7 +519,14 @@ void setup() {
   delay(500);
   pinMode(CONFIG_BTN, INPUT_PULLUP);
 
-  // 1. Load saved settings from NVS (Preferences)
+  // 1. Enable both power control pins required by CrowPanel 4.2" V1.2A (green-sticker rev)
+  pinMode(EPD_PWR_2, OUTPUT);   // GPIO 41
+  digitalWrite(EPD_PWR_2, HIGH);
+  pinMode(EPD_PWR, OUTPUT);     // GPIO 7
+  digitalWrite(EPD_PWR, HIGH);
+  delay(200);
+
+  // 2. Load saved settings from NVS (Preferences)
   prefs.begin("bible_clock", true);
   cfg_ssid = prefs.getString("ssid", "");
   cfg_pass = prefs.getString("pass", "");
@@ -504,41 +534,34 @@ void setup() {
   cfg_mode = prefs.getString("mode", "time");
   prefs.end();
 
-  // 2. Initialize I2C & TCA9554
-  Wire.begin(I2C_SDA, I2C_SCL, 100000);
-  if (TCA.begin()) {
-    TCA.pinMode1(0, OUTPUT);
-    TCA.pinMode1(1, OUTPUT);
-    TCA.pinMode1(2, OUTPUT);
-  }
+  // 3. Initialize V1.2A E-Paper display
+  memset(epd_image, 0xFF, sizeof(epd_image));
+  EPD_GPIOInit();
+  EPD_RESET();
+  delay(100);
+  EPD_Init();
+  delay(100);
+  EPD_Clear();
+  delay(200);
 
-  // 3. Initialize Display & Backlight PWM
-  gfx->begin();
-  gfx->fillScreen(BLACK);
-  ledcAttach(LCD_BL, 5000, 8);
-  ledcWrite(LCD_BL, 255);
-
-  // 4. Initialize LVGL
+  // 4. Initialize LVGL with 8 KB stripe buffer
   lv_init();
-  lv_disp_draw_buf_init(&draw_buf, buf1, NULL, SCREEN_W * 4);
+  lv_disp_draw_buf_init(&draw_buf, buf1, NULL, SCREEN_W * 10);
 
   static lv_disp_drv_t disp_drv;
   lv_disp_drv_init(&disp_drv);
-  disp_drv.hor_res = SCREEN_W;
-  disp_drv.ver_res = SCREEN_H;
+  disp_drv.hor_res  = SCREEN_W;
+  disp_drv.ver_res  = SCREEN_H;
   disp_drv.flush_cb = my_disp_flush;
   disp_drv.draw_buf = &draw_buf;
   lv_disp_drv_register(&disp_drv);
 
   buildUI();
-  lv_tick_inc(5);
-  lv_timer_handler();
 
   // 5. Mount LittleFS
   if (!LittleFS.begin(true, "/littlefs", 10, "ffat")) {
     lv_label_set_text(label_verse, "LittleFS Mount Failed!");
-    lv_tick_inc(5);
-    lv_timer_handler();
+    renderScreenNow(true);
     while (1) delay(1000);
   }
 
@@ -547,10 +570,9 @@ void setup() {
     enterConfigMode();
   }
 
-  // 7. Connect to saved Wi-Fi (with 15s timeout -> fallback to Config Mode)
+  // 7. Connect to saved Wi-Fi
   lv_label_set_text(label_verse, ("Connecting to:\n" + cfg_ssid).c_str());
-  lv_tick_inc(5);
-  lv_timer_handler();
+  renderScreenNow(true);
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(cfg_ssid.c_str(), cfg_pass.c_str());
@@ -560,8 +582,6 @@ void setup() {
     if (isConfigTriggerHeld() || (millis() - wifiStart > 15000)) {
       enterConfigMode();
     }
-    lv_tick_inc(50);
-    lv_timer_handler();
     delay(50);
   }
 
@@ -570,17 +590,15 @@ void setup() {
 
   struct tm timeinfo;
   while (!getLocalTime(&timeinfo, 500)) {
-    lv_tick_inc(50);
-    lv_timer_handler();
+    delay(50);
   }
 
+  force_full_refresh = true;
   updateClockAndVerse();
-  lv_tick_inc(5);
-  lv_timer_handler();
 }
 
 void loop() {
-  // Check for 3-second hold on BOOT button (GPIO 0) to enter Setup Mode
+  // Check for 3-second hold on CrowPanel MENU button (IO2) to enter Setup Mode
   if (isConfigTriggerHeld()) {
     if (holdStartMs == 0) {
       holdStartMs = millis();
@@ -591,8 +609,6 @@ void loop() {
     holdStartMs = 0;
   }
 
-  lv_tick_inc(5);
-  lv_timer_handler();
   updateClockAndVerse();
-  delay(5);
+  delay(100);
 }
